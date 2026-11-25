@@ -16,6 +16,14 @@ sealed class SessionConfig
     /// <summary>비어 있으면 --permission-mode 를 넘기지 않는다.</summary>
     public string PermissionMode { get; set; } = "";
     public string ExtraArgs { get; set; } = "";
+    /// <summary>
+    /// 비어 있지 않으면 rc 서버가 아니라 "복구 세션": 이 ID 의 예전 대화를
+    /// `claude --resume &lt;id&gt; --remote-control` 로 숨겨진 콘솔에서 이어 실행한다.
+    /// </summary>
+    public string ResumeId { get; set; } = "";
+
+    [JsonIgnore]
+    public bool IsResume => !string.IsNullOrWhiteSpace(ResumeId);
     /// <summary>프로그램이 시작될 때(=재부팅 후) 자동으로 시작할지 여부.</summary>
     public bool Enabled { get; set; } = true;
 
@@ -30,6 +38,9 @@ sealed class AppConfig
 {
     /// <summary>claude 실행 파일 경로. 비어 있으면 PATH 에서 찾는다.</summary>
     public string ClaudePath { get; set; } = "";
+    /// <summary>목록 정렬 기준 열(-1 이면 등록 순서)과 방향.</summary>
+    public int SortColumn { get; set; } = -1;
+    public bool SortDescending { get; set; }
     public bool AutoRestart { get; set; } = true;
     public List<SessionConfig> Sessions { get; set; } = new();
 }
@@ -102,9 +113,16 @@ static class AutoStart
     /// <summary>exe 를 옮긴 경우 등록된 경로를 현재 위치로 고친다.</summary>
     public static void FixPathIfMoved()
     {
+        // 시험용 설정 폴더로 띄운 인스턴스가 실제 자동 실행 등록을 자기 경로로 바꿔 버리면 안 된다.
+        if (Environment.GetEnvironmentVariable("CLAUDE_RC_MANAGER_HOME") is { Length: > 0 }) return;
+
         using var key = Registry.CurrentUser.OpenSubKey(RunKey);
-        if (key?.GetValue(ValueName) is string cur && !string.Equals(cur, Command, StringComparison.OrdinalIgnoreCase))
-            Set(true);
+        if (key?.GetValue(ValueName) is not string cur || string.Equals(cur, Command, StringComparison.OrdinalIgnoreCase)) return;
+
+        // 등록된 exe 가 아직 있으면 사용자가 고른 위치이므로 그대로 둔다. 없어졌을 때만 지금 위치로 고친다.
+        var m = System.Text.RegularExpressions.Regex.Match(cur, "^\"([^\"]+)\"");
+        var registered = m.Success ? m.Groups[1].Value : cur.Split(' ')[0];
+        if (!File.Exists(registered)) Set(true);
     }
 }
 

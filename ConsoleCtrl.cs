@@ -44,6 +44,32 @@ static class ConsoleCtrl
         }
     }
 
+    [DllImport("kernel32.dll")] static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int cmd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    /// <summary>
+    /// 숨겨 둔 콘솔 창을 보이게/다시 숨기게 한다. 바뀐 뒤 보이는 상태면 true, 숨겨졌으면 false, 창을 못 찾으면 null.
+    /// (복구 세션이 화면에서 뭔가 묻고 있을 때 직접 답할 수 있게 하기 위한 것)
+    /// </summary>
+    public static bool? ToggleWindow(int pid)
+    {
+        IntPtr hwnd;
+        lock (Gate)
+        {
+            FreeConsole();
+            if (!AttachConsole((uint)pid)) return null;
+            try { hwnd = GetConsoleWindow(); }
+            finally { FreeConsole(); }
+        }
+        if (hwnd == IntPtr.Zero) return null;
+        bool show = !IsWindowVisible(hwnd);
+        ShowWindow(hwnd, show ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
+        if (show) SetForegroundWindow(hwnd);
+        return show;
+    }
+
     /// <summary>Ctrl+C 로 끝내 보고, 시간 안에 안 끝나면 프로세스 트리를 강제 종료한다. 정상 종료됐으면 true.</summary>
     public static bool StopGracefully(int pid, int timeoutMs)
     {

@@ -167,6 +167,17 @@ sealed class MainForm : Form
         _list.Columns.Add("PID", 60);
         _list.Columns.Add("시작 시각", 120);
         _list.Columns.Add("모드", 80);
+        // 창이 실제로 만들어지기 전에는 ListView 가 정렬을 하지 않으므로, 만들어진 직후에 저장된 정렬을 한 번 더 적용한다
+        _list.HandleCreated += (_, _) => BeginInvoke(ApplySort);
+        _list.ColumnClick += (_, e) =>
+        {
+            // 같은 열을 다시 누르면 오름차순 → 내림차순 → 정렬 해제(등록 순서) 로 돈다
+            if (_cfg.SortColumn != e.Column) { _cfg.SortColumn = e.Column; _cfg.SortDescending = false; }
+            else if (!_cfg.SortDescending) _cfg.SortDescending = true;
+            else { _cfg.SortColumn = -1; _cfg.SortDescending = false; }
+            Store.Save(_cfg);
+            ApplySort();
+        };
         _list.ItemChecked += (_, e) =>
         {
             if (_populating || e.Item.Tag is not SessionRunner r) return;
@@ -200,12 +211,17 @@ sealed class MainForm : Form
         Btn("폴더 열기", OpenFolder);
         tools.Items.Add(new ToolStripSeparator());
         Btn("기존 rc 가져오기", () => ImportExisting(false), "이 PC에서 claude rc 를 쓰던 폴더를 찾아 등록");
+        Btn("세션 복구", ShowRecover, "이 폴더의 예전 대화를 골라 claude --resume 으로 이어서 실행");
+        Btn("콘솔 보기", ToggleConsole, "복구 세션의 숨겨진 콘솔 창을 보이기/숨기기 (화면에서 직접 입력해야 할 때)");
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("시작", null, (_, _) => StartSessions(SelectedRunners(), true));
         menu.Items.Add("중지", null, (_, _) => SelectedRunners().ForEach(r => r.Stop()));
         menu.Items.Add("재시작", null, (_, _) => RestartSelected());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("세션 복구…", null, (_, _) => ShowRecover());
+        menu.Items.Add("콘솔 보기/숨기기", null, (_, _) => ToggleConsole());
+        menu.Items.Add("폴더 신뢰 확인 (터미널에서 claude 열기)", null, (_, _) => { if (SelectedRunners().FirstOrDefault() is { } r) OpenTrustTerminal(r); });
         menu.Items.Add("로그 보기", null, (_, _) => ShowLog());
         menu.Items.Add("웹에서 열기", null, (_, _) => OpenWeb());
         menu.Items.Add("폴더 열기", null, (_, _) => OpenFolder());
@@ -306,21 +322,69 @@ sealed class MainForm : Form
         _list.EndUpdate();
         _populating = false;
         RefreshRows();
+        ApplySort();
+    }
+
+    static readonly string[] ColumnTitles = { "이름", "폴더", "상태", "PID", "시작 시각", "모드" };
+
+    /// <summary>
+    /// 저장된 정렬 기준대로 목록을 다시 줄 세우고, 열 제목에 방향 화살표를 붙인다.
+    /// 상태·PID 는 계속 바뀌지만 줄이 저절로 뛰어다니지 않도록, 열 제목을 누를 때와 목록을 새로 만들 때만 정렬한다.
+    /// </summary>
+    void ApplySort()
+    {
+        int col = _cfg.SortColumn >= 0 && _cfg.SortColumn < ColumnTitles.Length ? _cfg.SortColumn : -1;
+        for (int i = 0; i < ColumnTitles.Length; i++)
+        {
+            var text = ColumnTitles[i] + (i == col ? (_cfg.SortDescending ? " ▼" : " ▲") : "");
+            if (_list.Columns[i].Text != text) _list.Columns[i].Text = text;
+        }
+        _list.ListViewItemSorter = new RowComparer(col, _cfg.SortDescending, _runners);   // 대입하면 바로 정렬된다
+        _list.ListViewItemSorter = null;                                                  // 이후 글자 갱신 때 다시 정렬되지 않게
+    }
+
+    sealed class RowComparer(int column, bool descending, List<SessionRunner> order) : System.Collections.IComparer
+    {
+        public int Compare(object? a, object? b)
+        {
+            var x = (ListViewItem)a!; var y = (ListViewItem)b!;
+            int c = 0;
+            if (column >= 0)
+            {
+                string s = x.SubItems[column].Text, t = y.SubItems[column].Text;
+                if (s.Length == 0 || t.Length == 0)
+                    c = s.Length == 0 ? (t.Length == 0 ? 0 : 1) : -1;            // 빈 칸(중지된 항목의 PID 등)은 방향과 상관없이 맨 아래
+                else
+                {
+                    c = column == 3 && int.TryParse(s, out int p) && int.TryParse(t, out int q)
+                        ? p.CompareTo(q)
+                        : string.Compare(s, t, StringComparison.CurrentCultureIgnoreCase);
+                    if (descending) c = -c;
+                }
+            }
+            return c != 0 ? c : Index(x).CompareTo(Index(y));                    // 같으면 등록 순서
+        }
+
+        int Index(ListViewItem i) => i.Tag is SessionRunner r ? order.IndexOf(r) : int.MaxValue;
     }
 
     void RefreshRows()
     {
         int running = 0;
+        bool renamed = false;
         foreach (ListViewItem item in _list.Items)
         {
             if (item.Tag is not SessionRunner r) continue;
             if (r.IsRunning) running++;
-            Set(item, 0, r.Config.DisplayName);
+            r.ProbeResume();
+            r.ProbeTrust();
+            if (r.ProbeNames()) renamed = true;
+            Set(item, 0, r.SessionNames.Length > 0 ? $"{r.Config.DisplayName} — {r.SessionNames}" : r.Config.DisplayName);
             Set(item, 1, r.Config.Directory);
             Set(item, 2, r.StatusText);
             Set(item, 3, r.Pid?.ToString() ?? "");
             Set(item, 4, r.IsRunning && r.StartedAt is { } t ? t.ToString("MM-dd HH:mm:ss") : "");
-            Set(item, 5, r.Config.SpawnMode);
+            Set(item, 5, r.Config.IsResume ? "복구 세션" : r.Config.SpawnMode);
             var color = r.State switch
             {
                 RunState.Connected => Color.FromArgb(0, 128, 60),
@@ -331,6 +395,13 @@ sealed class MainForm : Form
             };
             if (item.ForeColor != color) item.ForeColor = color;
         }
+        // 처음 쓰는 폴더라 claude 가 시작을 거부한 항목이 있으면, 창이 보일 때 한 번만 물어본다
+        if (Visible && _runners.FirstOrDefault(r => r.NeedsTrust && !r.TrustPrompted) is { } untrusted)
+        {
+            untrusted.TrustPrompted = true;
+            BeginInvoke(() => PromptTrust(untrusted));
+        }
+        if (renamed) Store.Save(_cfg);   // 앱에서 바꾼 이름을 설정에도 남겨, 세션이 꺼져 있어도 그 이름으로 보이게 한다
         var tip = $"{AppTitle} — 실행 중 {running}/{_runners.Count}";
         if (_tray.Text != tip) _tray.Text = tip;
 
@@ -363,7 +434,7 @@ sealed class MainForm : Form
         foreach (var r in targets)
         {
             if (r.IsActive) continue;
-            var pid = BridgePointers.LivePid(r.Config.Directory);
+            int? pid = r.Config.IsResume ? Transcripts.FindLive(r.Config.ResumeId)?.Pid : BridgePointers.LivePid(r.Config.Directory);
             if (pid is int p) external.Add((r, p)); else toStart.Add(r);
         }
 
@@ -374,7 +445,7 @@ sealed class MainForm : Form
             {
                 var names = string.Join("\n", external.Select(e => $"  • {e.r.Config.DisplayName} (PID {e.pid})"));
                 takeOver = MessageBox.Show(this,
-                    "다음 폴더에서는 이미 다른 곳(터미널 등)에서 claude rc 가 실행 중입니다.\n\n" + names +
+                    "다음 항목은 이미 다른 곳(터미널 등)에서 실행 중입니다.\n\n" + names +
                     "\n\n기존 프로세스를 종료하고 이 프로그램에서 다시 시작할까요?\n(그 세션에서 진행 중인 작업이 있으면 중단됩니다)",
                     AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
             }
@@ -383,7 +454,10 @@ sealed class MainForm : Form
                 if (!takeOver) { r.MarkExternal(); continue; }
                 // 터미널에서 Ctrl+C 를 누른 것처럼 끝내야 그쪽에 붙어 있던 세션들이 전부 넘어온다.
                 r.MarkTakingOver();
-                await Task.Run(() => ConsoleCtrl.StopGracefully(pid, 20000));
+                if (r.Config.IsResume)
+                    await Task.Run(() => { try { using var p = Process.GetProcessById(pid); p.Kill(entireProcessTree: true); p.WaitForExit(5000); } catch { } });
+                else
+                    await Task.Run(() => ConsoleCtrl.StopGracefully(pid, 20000));
                 if (IsDisposed || _reallyExit) return;
                 toStart.Add(r);
             }
@@ -417,6 +491,12 @@ sealed class MainForm : Form
     {
         var r = SelectedRunners().FirstOrDefault();
         if (r == null) return;
+        if (r.Config.IsResume)
+        {
+            MessageBox.Show(this, "복구 세션은 편집할 항목이 없습니다. 필요 없으면 삭제하고, 다른 대화는 [세션 복구]에서 추가하세요.",
+                AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         var before = (r.Config.Directory, r.Config.Name, r.Config.SpawnMode, r.Config.PermissionMode, r.Config.ExtraArgs);
         var copy = new SessionConfig
         {
@@ -444,7 +524,7 @@ sealed class MainForm : Form
 
     bool IsDuplicate(string dir, SessionRunner? except)
     {
-        bool dup = _runners.Any(x => !ReferenceEquals(x, except) &&
+        bool dup = _runners.Any(x => !ReferenceEquals(x, except) && !x.Config.IsResume &&
             string.Equals(x.Config.Directory.TrimEnd('\\'), dir.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase));
         if (dup) MessageBox.Show(this, "이미 등록된 폴더입니다:\n" + dir, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
         return dup;
@@ -469,7 +549,7 @@ sealed class MainForm : Form
 
     void ImportExisting(bool silentIfNone)
     {
-        var known = new HashSet<string>(_runners.Select(r => r.Config.Directory.TrimEnd('\\')), StringComparer.OrdinalIgnoreCase);
+        var known = new HashSet<string>(_runners.Where(r => !r.Config.IsResume).Select(r => r.Config.Directory.TrimEnd('\\')), StringComparer.OrdinalIgnoreCase);
         var found = BridgePointers.Scan().Where(i => !known.Contains(i.Directory.TrimEnd('\\'))).ToList();
         if (found.Count == 0)
         {
@@ -490,6 +570,67 @@ sealed class MainForm : Form
         Store.Save(_cfg);
         RebuildList();
         StartSessions(added, interactive: true);
+    }
+
+    void ShowRecover()
+    {
+        var dirs = _runners.Select(r => r.Config.Directory).ToList();
+        if (dirs.Count == 0)
+        {
+            MessageBox.Show(this, "먼저 폴더를 등록하세요.", AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        using var dlg = new RecoverForm(_cfg, dirs, SelectedRunners().FirstOrDefault()?.Config.Directory);
+        if (dlg.ShowDialog(this) != DialogResult.OK || dlg.Managed.Count == 0 || dlg.ManagedDirectory == null) return;
+
+        // 고른 대화를 "복구 세션" 항목으로 등록한다: 창 없이 실행되고, 죽으면 다시 띄우고, 재부팅 후에도 자동 시작된다.
+        var added = new List<SessionRunner>();
+        foreach (var it in dlg.Managed)
+        {
+            if (_runners.Any(r => string.Equals(r.Config.ResumeId, it.SessionId, StringComparison.OrdinalIgnoreCase))) continue;
+            var s = new SessionConfig { Directory = dlg.ManagedDirectory, ResumeId = it.SessionId, Name = "↩ " + it.Title };
+            _cfg.Sessions.Add(s);
+            added.Add(AddRunner(s));
+        }
+        if (added.Count == 0)
+        {
+            MessageBox.Show(this, "선택한 대화는 이미 목록에 있습니다.", AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        Store.Save(_cfg);
+        RebuildList();
+        StartSessions(added, interactive: true);
+    }
+
+    void PromptTrust(SessionRunner r)
+    {
+        var answer = MessageBox.Show(this,
+            $"'{r.Config.DisplayName}' 을(를) 시작하지 못했습니다.\n\n" +
+            $"{r.Config.Directory}\n\n" +
+            "이 폴더는 Claude 에서 아직 한 번도 열어 본 적이 없어 \"이 폴더를 신뢰합니까?\" 확인이 필요합니다.\n" +
+            "터미널을 열어 claude 를 실행할까요?\n\n" +
+            "터미널에서 신뢰를 수락한 뒤 /exit 로 끝내고, 매니저에서 이 항목을 [시작] 하면 됩니다.",
+            AppTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+        if (answer == DialogResult.Yes) OpenTrustTerminal(r);
+    }
+
+    void OpenTrustTerminal(SessionRunner r)
+    {
+        try { Transcripts.OpenClaude(_cfg, r.Config.Directory); }
+        catch (Exception ex) { MessageBox.Show(this, "터미널을 열지 못했습니다: " + ex.Message, AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    void ToggleConsole()
+    {
+        var r = SelectedRunners().FirstOrDefault();
+        if (r == null) return;
+        if (!r.Config.IsResume)
+        {
+            MessageBox.Show(this, "rc 서버는 콘솔 화면이 없습니다. [로그]에서 출력을 볼 수 있습니다.", AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (r.ToggleConsole() == null)
+            MessageBox.Show(this, "실행 중인 콘솔을 찾지 못했습니다. 세션이 실행 중인지 확인하세요.", AppTitle, MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     void ShowLog()
