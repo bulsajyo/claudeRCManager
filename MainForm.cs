@@ -260,6 +260,7 @@ sealed class MainForm : Form
         bottom.Controls.Add(login);
 
         Controls.Add(_list);
+        ImeFix.Attach(this);
         Controls.Add(tools);
         Controls.Add(bottom);
 

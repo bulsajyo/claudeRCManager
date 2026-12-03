@@ -67,6 +67,7 @@ sealed class EditForm : Form
         Controls.Add(buttons);
         AcceptButton = ok;
         CancelButton = cancel;
+        ImeFix.Attach(this);
 
         _dir.Text = Result.Directory;
         _name.Text = Result.Name;

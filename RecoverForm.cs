@@ -84,6 +84,7 @@ sealed class RecoverForm : Form
         Controls.Add(bottom);
         AcceptButton = manage;
         CancelButton = close;
+        ImeFix.Attach(this);
 
         foreach (var d in directories.Distinct(StringComparer.OrdinalIgnoreCase)) _folder.Items.Add(d);
         _folder.SelectedIndexChanged += (_, _) => LoadList();
